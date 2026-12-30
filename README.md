@@ -464,6 +464,11 @@ so none are used.
 
 - Native AAudio low-latency output, no Java between the decoder and the audio driver. Falls back to `AudioTrack` on its own,
   and when the system equalizer is on.
+- The output buffer starts small and grows only if the TV really underruns. Sound that piles up after a network stall is
+  shortened back with cross-fades, so it does not stay behind the picture; on a network that keeps stalling, a little more
+  of it is kept on purpose.
+- Stereo is the best setting on the QM6K Pro (Android 14): its firmware mixes 5.1 and 7.1 from any app down to stereo, and
+  5.1 took about 40 ms longer to get there.
 
 </details>
 

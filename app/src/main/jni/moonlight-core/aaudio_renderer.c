@@ -3,6 +3,7 @@
 #include <aaudio/AAudio.h>
 #include <android/log.h>
 #include <jni.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -29,6 +30,8 @@ static int maxPendingMs = 40;
 static int16_t* ring;
 static int ringFrames;
 static int highWaterFrames;
+static _Atomic int bufferFrames;
+static int streamXRuns; // Callback thread, and openStreamLocked before the stream starts
 static _Atomic uint32_t readIdx;
 static _Atomic uint32_t writeIdx;
 
@@ -49,11 +52,42 @@ static _Atomic int underruns;
 static _Atomic int dropped;
 static _Atomic int reopens;
 
+// Audio that arrives in a bunch after a network stall stays queued in the ring for good, because both
+// ends run at the same rate: the sound then lags the picture until the next underrun. The lowest fill
+// seen over a window is queue that was never needed; it is removed one packet at a time, cross-fading
+// each removed packet into the next one. When the ring runs dry soon after that, the network does need
+// the queue, so more of it is kept from then on. Only the producer thread touches these.
+#define TRIM_WINDOW_MS 3000
+#define TRIM_SPACING_PACKETS 8
+#define TRIM_REGRET_PACKETS 6000
+#define TRIM_KEEP_MIN_PACKETS 2
+#define TRIM_KEEP_MAX_PACKETS 8
+static int16_t* heldPacket;
+static bool holdingPacket;
+static int trimWindowFrames;
+static int trimMinQueuedFrames;
+static int trimPacketsLeft;
+static int trimKeepPackets;
+static int packetsSinceTrim;
+static int trimSeenUnderruns;
+static int trimmed;
+static int lastLoggedTrimmed;
+
 static int minInt(int a, int b) { return a < b ? a : b; }
 static int maxInt(int a, int b) { return a > b ? a : b; }
 
 static aaudio_data_callback_result_t dataCallback(AAudioStream* s, void* userData, void* audioData, int32_t numFrames) {
-    (void)s; (void)userData;
+    (void)userData;
+    int xruns = AAudioStream_getXRunCount(s);
+    if (xruns > streamXRuns) {
+        // The buffer itself ran dry, whatever the ring held: half a burst more
+        streamXRuns = xruns;
+        int size = AAudioStream_getBufferSizeInFrames(s);
+        if (size < framesPerBurst * 3) {
+            AAudioStream_setBufferSizeInFrames(s, minInt(size + maxInt(framesPerBurst / 2, 1), framesPerBurst * 3));
+            atomic_store(&bufferFrames, AAudioStream_getBufferSizeInFrames(s));
+        }
+    }
     int16_t* out = (int16_t*)audioData;
     uint32_t r = atomic_load_explicit(&readIdx, memory_order_relaxed);
     uint32_t w = atomic_load_explicit(&writeIdx, memory_order_acquire);
@@ -145,13 +179,26 @@ static int openStreamLocked(void) {
         return -2;
     }
     framesPerBurst = maxInt(AAudioStream_getFramesPerBurst(stream), 1);
-    // Three bursts (12 ms at 192-frame bursts): two underran audibly on the C8K with the ring alone
-    AAudioStream_setBufferSizeInFrames(stream, framesPerBurst * 3);
+    // Start small and let the callback grow it on real underruns, up to three bursts. 12 ms because two
+    // 192-frame bursts underran audibly on the C8K; the QM6K Pro has 864-frame bursts, so there three
+    // from the start cost 30 ms more than one and a half.
+    AAudioStream_setBufferSizeInFrames(stream, maxInt(framesPerBurst * 3 / 2, sampleRate / 1000 * 12));
+    atomic_store(&bufferFrames, AAudioStream_getBufferSizeInFrames(stream));
+    streamXRuns = 0;
     LOGI("AAudio open: ch=%d rate=%d burst=%d buffer=%d capacity=%d perf=%d sharing=%d",
          channels, sampleRate, framesPerBurst, AAudioStream_getBufferSizeInFrames(stream),
          AAudioStream_getBufferCapacityInFrames(stream), AAudioStream_getPerformanceMode(stream),
          AAudioStream_getSharingMode(stream));
     return 0;
+}
+
+static void resetTrim(void) {
+    holdingPacket = false;
+    trimWindowFrames = 0;
+    trimMinQueuedFrames = INT_MAX;
+    trimPacketsLeft = 0;
+    packetsSinceTrim = TRIM_REGRET_PACKETS;
+    trimSeenUnderruns = atomic_load(&underruns);
 }
 
 int AAudioRenderer_Setup(int channelCount, int rate, int spf, int maxPending) {
@@ -160,6 +207,10 @@ int AAudioRenderer_Setup(int channelCount, int rate, int spf, int maxPending) {
     sampleRate = rate;
     samplesPerFrame = spf;
     maxPendingMs = maxPending > 0 ? maxPending : 40;
+    resetTrim();
+    trimKeepPackets = TRIM_KEEP_MIN_PACKETS;
+    trimmed = 0;
+    lastLoggedTrimmed = 0;
     atomic_store(&needReopen, false);
     atomic_store(&started, false);
     atomic_store(&producing, false);
@@ -180,7 +231,12 @@ int AAudioRenderer_Setup(int channelCount, int rate, int spf, int maxPending) {
     // Latency bound for the ring itself (~40 ms at 48 kHz); the common-c queue is bounded separately
     highWaterFrames = 4 * framesPerBurst + 4 * samplesPerFrame;
     ring = (int16_t*)calloc((size_t)ringFrames * channels, sizeof(int16_t));
-    if (ring == NULL) {
+    heldPacket = (int16_t*)calloc((size_t)samplesPerFrame * channels, sizeof(int16_t));
+    if (ring == NULL || heldPacket == NULL) {
+        free(ring);
+        ring = NULL;
+        free(heldPacket);
+        heldPacket = NULL;
         AAudioStream_close(stream);
         stream = NULL;
         pthread_mutex_unlock(&lifecycleLock);
@@ -228,6 +284,8 @@ void AAudioRenderer_Cleanup(void) {
     }
     free(ring);
     ring = NULL;
+    free(heldPacket);
+    heldPacket = NULL;
     ringFrames = 0;
     pthread_mutex_unlock(&lifecycleLock);
     LOGI("AAudio closed: underruns=%d dropped=%d reopens=%d", atomic_load(&underruns), atomic_load(&dropped), atomic_load(&reopens));
@@ -250,6 +308,7 @@ static void reopenLocked(void) {
     atomic_store(&writeIdx, 0);
     atomic_store(&producing, false);
     atomic_store(&emptyCallbacks, 0);
+    resetTrim();
     if (openStreamLocked() == 0 && atomic_load(&started)) {
         AAudioStream_requestStart(stream);
     }
@@ -261,6 +320,56 @@ static int64_t nowNs(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+// Returns the packet to queue, or NULL when this one is being removed to shorten the queue
+static const int16_t* trimQueue(const int16_t* frames, int frameCount, int queuedFrames) {
+    if (frameCount != samplesPerFrame) {
+        return frames;
+    }
+    if (holdingPacket) {
+        // Start as the removed packet, which continues what is already queued, and end as this one
+        for (int i = 0; i < frameCount; i++) {
+            for (int c = 0; c < channels; c++) {
+                int k = i * channels + c;
+                heldPacket[k] = (int16_t)((heldPacket[k] * (frameCount - i) + frames[k] * i) / frameCount);
+            }
+        }
+        holdingPacket = false;
+        return heldPacket;
+    }
+    int u = atomic_load(&underruns);
+    if (u != trimSeenUnderruns) {
+        trimSeenUnderruns = u;
+        if (packetsSinceTrim < TRIM_REGRET_PACKETS) {
+            trimKeepPackets = minInt(trimKeepPackets + 2, TRIM_KEEP_MAX_PACKETS);
+        }
+        trimPacketsLeft = 0;
+    }
+    packetsSinceTrim = minInt(packetsSinceTrim + 1, TRIM_REGRET_PACKETS);
+    if (trimPacketsLeft > 0) {
+        if (queuedFrames <= trimKeepPackets * samplesPerFrame) {
+            // The queue shrank by itself in the meantime
+            trimPacketsLeft = 0;
+        }
+        else if (packetsSinceTrim >= TRIM_SPACING_PACKETS) {
+            trimPacketsLeft--;
+            memcpy(heldPacket, frames, (size_t)frameCount * channels * sizeof(int16_t));
+            holdingPacket = true;
+            packetsSinceTrim = 0;
+            trimmed++;
+            return NULL;
+        }
+        return frames;
+    }
+    trimMinQueuedFrames = minInt(trimMinQueuedFrames, queuedFrames);
+    trimWindowFrames += frameCount;
+    if (trimWindowFrames >= sampleRate / 1000 * TRIM_WINDOW_MS) {
+        trimPacketsLeft = maxInt(0, trimMinQueuedFrames / samplesPerFrame - trimKeepPackets);
+        trimWindowFrames = 0;
+        trimMinQueuedFrames = INT_MAX;
+    }
+    return frames;
 }
 
 void AAudioRenderer_Write(const int16_t* frames, int frameCount) {
@@ -283,12 +392,14 @@ void AAudioRenderer_Write(const int16_t* frames, int frameCount) {
         lastStatsLogNs = t;
         int u = atomic_load(&underruns), d = atomic_load(&dropped);
         // Quiet while the stream is clean; one line per window in which the counters moved
-        if (u != atomic_load(&lastLoggedUnderruns) || d != atomic_load(&lastLoggedDropped)) {
-            LOGI("AAudio stats: underruns +%d (total %d), dropped +%d (total %d), queued %d frames, over %d ms",
+        if (u != atomic_load(&lastLoggedUnderruns) || d != atomic_load(&lastLoggedDropped) || trimmed != lastLoggedTrimmed) {
+            LOGI("AAudio stats: underruns +%d (total %d), dropped +%d (total %d), trimmed +%d (total %d, keeping %d), queued %d frames, buffer %d, over %d ms",
                  u - atomic_load(&lastLoggedUnderruns), u, d - atomic_load(&lastLoggedDropped), d,
-                 (int)(atomic_load(&writeIdx) - atomic_load(&readIdx)), windowMs);
+                 trimmed - lastLoggedTrimmed, trimmed, trimKeepPackets,
+                 (int)(atomic_load(&writeIdx) - atomic_load(&readIdx)), atomic_load(&bufferFrames), windowMs);
             atomic_store(&lastLoggedUnderruns, u);
             atomic_store(&lastLoggedDropped, d);
+            lastLoggedTrimmed = trimmed;
         }
     }
     if (atomic_load(&needReopen)) {
@@ -307,6 +418,10 @@ void AAudioRenderer_Write(const int16_t* frames, int frameCount) {
     if (used >= highWaterFrames || used + frameCount > ringFrames) {
         // The HAL is behind (route change, stall): bound the latency by dropping this packet
         atomic_fetch_add(&dropped, 1);
+        return;
+    }
+    frames = trimQueue(frames, frameCount, used);
+    if (frames == NULL) {
         return;
     }
     int pos = (int)(w % (uint32_t)ringFrames);
